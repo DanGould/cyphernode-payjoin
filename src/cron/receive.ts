@@ -245,13 +245,14 @@ async function processReceiveSession(receiveSess: Receive, config: Config) {
         logger.error(processReceiveSession, 'failed to get fee rate:', minFeeError);
         return;
       }
-      logger.info(processReceiveSession, 'min fee rate:', minFeeResult?.feerate);
+      const minFeeRate = Number(minFeeResult?.feerate);
+      logger.info(processReceiveSession, 'min fee rate:', minFeeRate);
 
       if (receiver instanceof payjoin.UncheckedOriginalPayload) {
         logger.debug(processReceiveSession, 'Receiver is in UncheckedOriginalPayload state');
 
         receiver = receiver.checkBroadcastSuitability(
-            BigInt(minFeeResult!.feerate),
+            BigInt(Math.ceil(minFeeRate * 250)), // sat/vB to sat/kwu
             { callback: canBroadcast },
         ).save(persister);
       }
@@ -452,7 +453,7 @@ async function processReceiveSession(receiveSess: Receive, config: Config) {
         const maxFeeRate = Math.min(config.MAX_PAYJOIN_FEE_RATE, Math.ceil(Number(maxFeeResult!.feerate) * 1.5));
         logger.info(processReceiveSession, 'max fee rate:', maxFeeRate);
 
-        receiver = receiver.applyFeeRange(BigInt(minFeeResult!.feerate), BigInt(maxFeeRate)).save(persister);
+        receiver = receiver.applyFeeRange(BigInt(Math.ceil(minFeeRate)), BigInt(Math.floor(maxFeeRate))).save(persister);
       }
       
       if (receiver instanceof payjoin.ProvisionalProposal || receiver instanceof payjoin.PayjoinProposal) {
