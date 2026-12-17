@@ -1,7 +1,8 @@
 export interface TxEntry {
   address: string | null;
   amount: string;           // satoshis serialised as string (bigint-safe)
-  ownedBy: 'sender' | 'receiver' | null;
+  // 'withdrawal': a pending withdrawal paid out of a receive's deposit (cut-through)
+  ownedBy: 'sender' | 'receiver' | 'withdrawal' | null;
 }
 
 export enum ReceiveStatus {

@@ -1,3 +1,5 @@
+import IBatchOutput from "./IBatchOutput";
+
 export default interface IBatchTx {
   txid?: string;
   hash?: string;
@@ -8,5 +10,5 @@ export default interface IBatchTx {
     replaceable: boolean;
     fee: number;
   };
-  outputs?: [];
+  outputs?: IBatchOutput[];
 }

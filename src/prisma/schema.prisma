@@ -82,6 +82,7 @@ model Receive {
   failedReason        String?       @map("failed_reason")
   createdTs           DateTime      @default(now()) @map("created_ts")
   updatedTs           DateTime      @updatedAt @map("updated_ts")
+  withdrawals         CutThroughWithdrawal[]
 
   @@unique([reservedInputTxid, reservedInputVout])
   @@index([bip21])
@@ -103,4 +104,31 @@ model SeenInputs {
   @@index([bip21])
 
   @@map("seen_inputs")
+}
+
+// A pending batcher withdrawal taken into a receive session's Payjoin (cut-through).
+// state: claiming -> held -> paid | requeued. postingTs is set just before the
+// proposal is sent, after which only a confirmed outcome may settle the row. outputId is the Cyphernode batcher
+// output id; its uniqueness is what stops two sessions holding one withdrawal.
+model CutThroughWithdrawal {
+  id                Int           @id @default(autoincrement())
+  receiveId         Int           @map("receive_id")
+  receive           Receive       @relation(fields: [receiveId], references: [id])
+  outputId          Int           @unique @map("output_id")
+  outputLabel       String?       @map("output_label")
+  address           String
+  scriptPubKey      String        @map("script_pubkey")
+  amount            BigInt
+  state             String
+  txid              String?
+  requeuedOutputId  Int?          @map("requeued_output_id")
+  postingTs         DateTime?     @map("posting_ts")
+  calledBackTs      DateTime?     @map("called_back_ts")
+  createdTs         DateTime      @default(now()) @map("created_ts")
+  updatedTs         DateTime      @updatedAt @map("updated_ts")
+
+  @@index([receiveId])
+  @@index([state])
+
+  @@map("cut_through_withdrawal")
 }

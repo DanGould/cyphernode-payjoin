@@ -42,6 +42,10 @@ jest.mock('../lib/db', () => ({
       findUnique: jest.fn(),
       findMany: jest.fn().mockResolvedValue([]),
     },
+    cutThroughWithdrawal: {
+      count: jest.fn().mockResolvedValue(0),
+      findMany: jest.fn().mockResolvedValue([]),
+    },
   },
 }));
 

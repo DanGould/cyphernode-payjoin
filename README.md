@@ -375,6 +375,35 @@ curl -X POST http://localhost:8000/jsonrpc \
 ```
 
 
+## Cut-through (experimental)
+
+With `CUT_THROUGH_ENABLED=true`, a Payjoin deposit can also pay pending withdrawals queued in a Cyphernode batcher, in
+the same transaction. When the sender allows output substitution, the receiver takes up to
+`CUT_THROUGH_MAX_WITHDRAWALS` of the oldest outputs of the `CUT_THROUGH_BATCHER_LABEL` batcher out of the batch
+(`removefrombatch`), adds them as outputs, and keeps the rest of the deposit on the deposit address as change. The
+deposit is still credited in full; the withdrawal outputs appear in `txOutputs` with `ownedBy: "withdrawal"`.
+
+Each withdrawal taken is recorded in `cut_through_withdrawal` and settled by the cron:
+
+- the proposal was never sent and the session ended: it goes back to the batcher (`addtobatch`, same address, amount
+  and label, `CUT_THROUGH_BATCH_WEBHOOK_URL` as its webhook);
+- the Payjoin confirmed and has `CUT_THROUGH_RELEASE_CONFIRMATIONS` confirmations (default 6), checked against the
+  transaction's own outputs: it is marked paid and `CUT_THROUGH_PAID_CALLBACK_URL` is notified with
+  `{outputId, outputLabel, address, amount, txid, receiveId}` (at least once; dedupe on `outputId`);
+- the sender's original transaction confirmed instead: it goes back to the batcher at the same depth, since a reorg
+  could still confirm the Payjoin;
+- otherwise it stays held.
+
+Rows in state `claiming` (the outcome of `removefrombatch` is unknown) or `requeuing` (the outcome of `addtobatch` is
+unknown) are never retried automatically and need to be reconciled by hand: retrying either can pay a withdrawal twice.
+
+Cyphernode's `batchspend` reads a batch's outputs before marking them spent, so a `removefrombatch` that lands in
+between is paid by that batch as well. Only enable cut-through on a batcher that `batchspend` does not run on
+concurrently, until that is fixed in Cyphernode.
+
+Other settings: `CUT_THROUGH_MIN_WITHDRAWAL` (sats, default 10000), `CUT_THROUGH_MIN_CHANGE` (sats left on the deposit
+output before the receiver's own input is added, default 20000).
+
 ## Other useful commands
 
 #### Start dev mode:

@@ -11,6 +11,7 @@ import { arrayBufferToHex, assertFeeLimits, describePayjoinError, extractCommitt
 import { addressCallbackUrl } from "../api/callback/address";
 import { ReceiverPersister } from "../lib/persister";
 import { claimSeenInputsForSession, outpointKey, SeenInputConflictError, SeenOutpoint } from "../lib/seenInputs";
+import { markWithdrawalsPosting, planCutThrough, settleCutThroughWithdrawals } from "./cutThrough";
 
   interface InputPairWithMetadata {
     inputPair: payjoin.InputPair;
@@ -75,9 +76,15 @@ export async function restoreReceiveSessions(config: Config) {
   // lets releaseReservedInput free the reserved input through its normal
   // posted/confirmed rules. firstSeenTs null keeps us from racing a payjoin
   // or fallback tx that is already in the mempool.
+  // A cut-through session stamps its withdrawals just before sending, so a
+  // crash between the send and the saved PostedPayjoinProposal event still
+  // counts as posted here.
   const allAbandonedPosted = await db.receive.findMany({
     where: {
-      session: { contains: 'PostedPayjoinProposal' },
+      OR: [
+        { session: { contains: 'PostedPayjoinProposal' } },
+        { withdrawals: { some: { postingTs: { not: null } } } },
+      ],
       confirmedTs: null,
       cancelledTs: null,
       fallbackTs: null,
@@ -121,6 +128,8 @@ export async function restoreReceiveSessions(config: Config) {
       terminalReserved.map(receiveSess => releaseReservedInput(receiveSess, config))
     );
   }
+
+  await settleCutThroughWithdrawals(config);
 }
 
 async function processReceiveSession(receiveSess: Receive, config: Config) {
@@ -356,7 +365,23 @@ async function processReceiveSession(receiveSess: Receive, config: Config) {
       if (receiver instanceof payjoin.WantsOutputs) {
         logger.debug(processReceiveSession, 'Receiver is in WantsOutputs state');
 
-        if (config.OUTPUT_SUBSTITUTION_ENABLED && receiver.outputSubstitution() === payjoin.OutputSubstitution.Enabled) {
+        // Cut-through replaces the deposit output, which the sender allows only
+        // with output substitution on. The deposit script stays as the change
+        // output, so the address watch below keeps working unchanged.
+        const cutThrough = config.CUT_THROUGH_ENABLED && receiver.outputSubstitution() === payjoin.OutputSubstitution.Enabled
+          ? await planCutThrough(receiveSess, config)
+          : null;
+
+        if (cutThrough) {
+          const outputs = cutThrough.outputs.map((o) => payjoin.TxOut.create({
+            valueSat: o.valueSats,
+            scriptPubkey: hexToArrayBuffer(o.scriptPubKey),
+          }));
+          receiver = receiver.replaceReceiverOutputs(outputs, hexToArrayBuffer(cutThrough.drainScriptPubKey))
+            .commitOutputs()
+            .save(persister);
+          logger.info(processReceiveSession, `committed ${cutThrough.withdrawals.length} withdrawal output(s) for session ${receiveSess.id}`);
+        } else if (config.OUTPUT_SUBSTITUTION_ENABLED && receiver.outputSubstitution() === payjoin.OutputSubstitution.Enabled) {
           // explicit bech32 to match the mobile wallet's bip84 default.
           const { error: addrError, result: addrResult } = await cnClient.getnewaddress({ addressType: "bech32", wallet: config.RECEIVE_WALLET });
           if (!addrError && addrResult?.address) {
@@ -491,12 +516,23 @@ async function processReceiveSession(receiveSess: Receive, config: Config) {
           return { address, amount: amount.toString(), ownedBy };
         });
 
+        // Withdrawal outputs are the ones this session took from the batcher, in
+        // any state: one requeued meanwhile must still be recognized, so the
+        // check before posting can refuse to pay it a second time.
+        const sessionWithdrawals = await db.cutThroughWithdrawal.findMany({
+          where: { receiveId: receiveSess.id },
+        });
+        const withdrawalScripts = new Set(sessionWithdrawals.map((w) => w.scriptPubKey.toLowerCase()));
+
         const txOutputs = decodedFinalPsbtResult.tx.vout.map((output) => {
           const address = output.scriptPubKey?.address ?? null;
           const amount = Utils.btcToSats(output.value || 0);
-          const ownedBy: 'sender' | 'receiver' | null =
-            address === effectiveReceiverAddress ? 'receiver' : address != null ? 'sender' : null;
-          return { address, amount: amount.toString(), ownedBy };
+          const scriptHex = output.scriptPubKey?.hex?.toLowerCase() ?? '';
+          const ownedBy: 'sender' | 'receiver' | 'withdrawal' | null =
+            address === effectiveReceiverAddress ? 'receiver'
+              : withdrawalScripts.has(scriptHex) ? 'withdrawal'
+                : address != null ? 'sender' : null;
+          return { address, amount: amount.toString(), ownedBy, scriptHex };
         });
 
         receiverTotalInputAmount = txInputs
@@ -519,7 +555,14 @@ async function processReceiveSession(receiveSess: Receive, config: Config) {
           .reduce((acc, o) => acc + BigInt(o.amount), 0n);
         logger.debug(processReceiveSession, 'total sender output amount:', senderTotalOutputAmount);
 
-        const netReceived = receiverTotalOutputAmount - receiverTotalInputAmount;
+        // Withdrawals paid from the deposit are still value the deposit brought
+        // in, so they count towards what was received.
+        const withdrawalTotalOutputAmount = txOutputs
+          .filter(o => o.ownedBy === 'withdrawal')
+          .reduce((acc, o) => acc + BigInt(o.amount), 0n);
+        logger.debug(processReceiveSession, 'total withdrawal output amount:', withdrawalTotalOutputAmount);
+
+        const netReceived = receiverTotalOutputAmount + withdrawalTotalOutputAmount - receiverTotalInputAmount;
 
         if (netReceived < 0n) {
           logger.error(processReceiveSession, `receiver would lose ${-netReceived} sats (netReceived < 0) — aborting without sending proposal`);
@@ -549,7 +592,14 @@ async function processReceiveSession(receiveSess: Receive, config: Config) {
         // in case senderPaymentAmount is unknown (0n) or netReceived somehow exceeds it.
         const rawReceiverFee = senderPaymentAmount - netReceived;
         receiverFee = rawReceiverFee > 0n ? rawReceiverFee : 0n;
-        if (senderPaymentAmount <= 0n || receiverFee > config.MAX_PAYJOIN_ADDITIONAL_FEE) {
+        // The withdrawal outputs would cost as much in the batch they came
+        // from, so their share of receiverFee doesn't count against the limit.
+        // The payjoin library charges added outputs at the minimum fee rate:
+        // 8 bytes of value, a 1-byte script length and the script, per output.
+        const withdrawalOutputFee = txOutputs
+          .filter(o => o.ownedBy === 'withdrawal')
+          .reduce((acc, o) => acc + BigInt(9 + o.scriptHex.length / 2), 0n) * BigInt(Math.ceil(minFeeRate));
+        if (senderPaymentAmount <= 0n || receiverFee > config.MAX_PAYJOIN_ADDITIONAL_FEE + withdrawalOutputFee) {
           throw new Error('Unknown payment amount or excessive receiver fee contribution');
         }
         logger.debug(processReceiveSession, 'receiver fee:', receiverFee, 'sender payment:', senderPaymentAmount, 'net received:', netReceived);
@@ -597,6 +647,13 @@ async function processReceiveSession(receiveSess: Receive, config: Config) {
         // flush persisted state before sending the proposal so a crash after send can replay correctly
         await persister.flush();
 
+        const withdrawalOutputScripts = txOutputs.filter(o => o.ownedBy === 'withdrawal').map(o => o.scriptHex);
+        if (withdrawalOutputScripts.length > 0 && !(await markWithdrawalsPosting(receiveSess.id, withdrawalOutputScripts))) {
+          logger.error(processReceiveSession, `session ${receiveSess.id}: a withdrawal in the proposal is no longer held — not sending it`);
+          await db.receive.updateMany({ where: { id: receiveSess.id, failedTs: null }, data: { failedTs: new Date(), failedReason: 'cut_through_withdrawal_not_held' } });
+          return;
+        }
+
         const { rr, responseBuffer } = await fetchSessionResponse(receiveSess.bip21!, receiver.createPostRequest.bind(receiver));
 
         // Note: a success response here doesn't mean the sender accepted the PSBT.
@@ -617,7 +674,7 @@ async function processReceiveSession(receiveSess: Receive, config: Config) {
               senderInAmount: senderTotalInputAmount,
               senderOutAmount: senderTotalOutputAmount,
               txInputs,
-              txOutputs,
+              txOutputs: txOutputs.map(({ scriptHex: _scriptHex, ...o }) => o),
             }
           });
           logger.info(processReceiveSession, 'updated session with txid:', txid, receiveSess.id, updateResult);
@@ -874,7 +931,8 @@ export async function releaseReservedInput(receiveSess: Receive, config: Config)
       // nothing left to unlock (Core removed the lock when the tx arrived)
       let spentByPayjoin = false;
 
-      const posted = sessionHasPostedProposal(fresh.session);
+      const posted = sessionHasPostedProposal(fresh.session)
+        || (await db.cutThroughWithdrawal.count({ where: { receiveId: fresh.id, postingTs: { not: null } } })) > 0;
       if (posted) {
         if (!fresh.confirmedTs) {
           // Expiry does not invalidate a proposal already fetched by the

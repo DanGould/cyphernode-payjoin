@@ -23,6 +23,14 @@ export interface Config {
   MAX_PAYJOIN_ADDITIONAL_FEE: bigint; // sats — our extra contribution, as sender or receiver
   RESERVATION_RELEASE_GRACE: number; // seconds past expiryTs before an unbroadcast send lock is force-released
   SEND_PAYJOIN_CUTOFF: number; // seconds from send creation before we give up on payjoin and broadcast the original
+  CUT_THROUGH_ENABLED: boolean; // pay pending batcher withdrawals out of incoming Payjoin deposits
+  CUT_THROUGH_BATCHER_LABEL: string; // Cyphernode batcher whose pending outputs may be taken
+  CUT_THROUGH_MAX_WITHDRAWALS: number; // withdrawals added to one Payjoin at most
+  CUT_THROUGH_MIN_WITHDRAWAL: bigint; // sats — smaller withdrawals stay in the batch
+  CUT_THROUGH_MIN_CHANGE: bigint; // sats — the deposit output keeps at least this much before Bull's input is added
+  CUT_THROUGH_RELEASE_CONFIRMATIONS: number; // depth of a confirmed Original before its withdrawals go back to the batch
+  CUT_THROUGH_BATCH_WEBHOOK_URL: string; // webhookUrl for withdrawals put back with addtobatch ("" for none)
+  CUT_THROUGH_PAID_CALLBACK_URL: string; // notified when a Payjoin paying a withdrawal confirms ("" for none)
 }
 
 const sendWallet = process.env.SEND_WALLET || "01";
@@ -74,6 +82,14 @@ export let config: Config = {
   MAX_PAYJOIN_ADDITIONAL_FEE: BigInt(process.env.MAX_PAYJOIN_ADDITIONAL_FEE || 10000),
   RESERVATION_RELEASE_GRACE: Number(process.env.RESERVATION_RELEASE_GRACE || 1800), // 30m default for unbroadcast send locks; posted receive reservations require a confirmed outcome
   SEND_PAYJOIN_CUTOFF: Number(process.env.SEND_PAYJOIN_CUTOFF || 900), // 15m; caps the receiver's BIP21 expiry, which is often 24h+
+  CUT_THROUGH_ENABLED: process.env.CUT_THROUGH_ENABLED?.toLowerCase() === "true",
+  CUT_THROUGH_BATCHER_LABEL: process.env.CUT_THROUGH_BATCHER_LABEL || "default",
+  CUT_THROUGH_MAX_WITHDRAWALS: Number(process.env.CUT_THROUGH_MAX_WITHDRAWALS || 5),
+  CUT_THROUGH_MIN_WITHDRAWAL: BigInt(process.env.CUT_THROUGH_MIN_WITHDRAWAL || 10000),
+  CUT_THROUGH_MIN_CHANGE: BigInt(process.env.CUT_THROUGH_MIN_CHANGE || 20000),
+  CUT_THROUGH_RELEASE_CONFIRMATIONS: Number(process.env.CUT_THROUGH_RELEASE_CONFIRMATIONS || 6),
+  CUT_THROUGH_BATCH_WEBHOOK_URL: process.env.CUT_THROUGH_BATCH_WEBHOOK_URL || "",
+  CUT_THROUGH_PAID_CALLBACK_URL: process.env.CUT_THROUGH_PAID_CALLBACK_URL || "",
 };
 
 export function reloadConfig(): Config {
